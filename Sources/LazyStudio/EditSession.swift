@@ -1,6 +1,8 @@
 import Foundation
 @preconcurrency import AVFoundation
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 /// The recording IS the project: a list of keep/cut segments over the raw
 /// file. The AI drafts the list, clicks revise it, nothing is destructive
@@ -30,6 +32,18 @@ final class EditSession: ObservableObject {
     @Published var isTranscribing = false
     /// Playhead position in SOURCE time (pre-cut coordinates for the strip).
     @Published var playhead: Double = 0
+    /// The cinematic look — backdrop, framing, zoom, cursor. Changing it
+    /// re-renders the live preview; nothing is baked until Export.
+    @Published var style = CinematicStyle.saved
+    /// Where the mouse went and what it clicked, recorded alongside the video.
+    @Published private(set) var cursorTrack: CursorTrack?
+    /// Auto-zoom moves derived from the click track.
+    @Published private(set) var zoomPlan = ZoomPlan()
+    /// What the framed output actually measures — the caption overlay needs
+    /// it to sit in the right place once the frame is reshaped.
+    @Published var renderSize = CGSize(width: 16, height: 9)
+    /// Human-readable export progress ("Framing…", "Burning captions…").
+    @Published var exportStage = ""
     @Published var isPlaying = false
     private var timeObserver: Any?
 
@@ -49,11 +63,72 @@ final class EditSession: ObservableObject {
             videoSize = sz
         }
         segments = [Segment(start: 0, end: max(duration, 0.1), kept: true)]
+        cursorTrack = CursorTrack.load(for: url)
+        renderSize = videoSize
         player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
         loadFilmstrip()
         installPlayheadObserver()
+        // A saved edit reopens exactly as it was left — cuts and look.
+        loadProject()
+        rebuildZoomPlan()
+        applyPreviewComposition()
+        if hasCuts { await rebuildPreview() }
         // Auto-transcript: subtitles are just there, no button hunting.
         Task { await loadTranscript() }
+    }
+
+    // MARK: - The cinematic look
+
+    /// Re-derive auto-zoom from the click track (cheap; pure data).
+    func rebuildZoomPlan() {
+        guard let cursorTrack else { zoomPlan = ZoomPlan(); return }
+        zoomPlan = ZoomPlan.auto(track: cursorTrack, amount: style.zoomAmount,
+                                 duration: duration)
+    }
+
+    /// Adopt a new look: persist it, re-plan, and re-render the preview in
+    /// place — no item swap, so playback doesn't stutter or restart.
+    func apply(style newStyle: CinematicStyle) {
+        let zoomChanged = newStyle.zoomAmount != style.zoomAmount
+        style = newStyle
+        style.save()
+        if zoomChanged { rebuildZoomPlan() }
+        applyPreviewComposition()
+        saveProject()
+    }
+
+    /// Does this recording carry the data the cinematic layer needs?
+    var hasCursorData: Bool { !(cursorTrack?.samples.isEmpty ?? true) }
+    var clickCount: Int { cursorTrack?.clicks.count ?? 0 }
+
+    /// Build the composition for a given asset, or nil when the style is a
+    /// no-op. Shared by the preview and both export stages.
+    private func cinematicComposition(for asset: AVAsset, social: Bool) async -> AVMutableVideoComposition? {
+        await CinematicRenderer.videoComposition(
+            sourceSize: videoSize, style: style, track: cursorTrack,
+            plan: zoomPlan, keep: keptRanges, social: social, asset: asset
+        )
+    }
+
+    /// Bumped on every style change so a slow build for an older style can
+    /// tell it's been superseded and drop its result instead of flashing it.
+    private var previewGeneration = 0
+
+    /// Push the current look onto whatever the player is showing.
+    func applyPreviewComposition() {
+        guard let item = player.currentItem else { return }
+        previewGeneration += 1
+        let generation = previewGeneration
+        let asset = item.asset
+        Task { [weak self] in
+            guard let self else { return }
+            let comp = await self.cinematicComposition(for: asset, social: false)
+            guard self.previewGeneration == generation,
+                  let current = self.player.currentItem, current.asset === asset
+            else { return }
+            current.videoComposition = comp
+            self.renderSize = comp?.renderSize ?? self.videoSize
+        }
     }
 
     // MARK: - Playhead / seek / play-pause
@@ -187,6 +262,7 @@ final class EditSession: ObservableObject {
 
     @Published var canUndo = false
     @Published var canRedo = false
+    private var saveTask: Task<Void, Never>?
     private var undoStack: [[Segment]] = []
     private var redoStack: [[Segment]] = []
 
@@ -279,18 +355,24 @@ final class EditSession: ObservableObject {
     func revert() async {
         segments = [Segment(start: 0, end: max(duration, 0.1), kept: true)]
         player.replaceCurrentItem(with: AVPlayerItem(asset: AVURLAsset(url: url)))
+        applyPreviewComposition()
+        saveProject()
     }
 
     private func rebuildPreview() async {
         let asset = AVURLAsset(url: url)
         guard hasCuts else {
             player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+            applyPreviewComposition()
+            saveProject()
             return
         }
         if let comp = try? await Self.composition(asset: asset, keep: keptRanges) {
             player.replaceCurrentItem(with: AVPlayerItem(asset: comp))
+            applyPreviewComposition()
             player.play()
         }
+        saveProject()
     }
 
     static func composition(asset: AVURLAsset, keep: [AIEditor.EditPlan.Range]) async throws -> AVMutableComposition {
@@ -340,18 +422,46 @@ final class EditSession: ObservableObject {
         let staging = FileManager.default.temporaryDirectory
             .appendingPathComponent("lazystudio-export-\(UUID().uuidString).mp4")
         defer { try? FileManager.default.removeItem(at: staging) }
+        // Two render passes, because one composition can't do both jobs: the
+        // cinematic look needs a Core Image compositor, burned captions need
+        // the Core Animation layer tool, and AVFoundation won't run both.
+        let cine = await cinematicComposition(for: comp, social: social)
         // Social: 1080p H.264 — retina captures are 4–5K wide and platforms
         // just re-compress them badly; a clean 1080p upload looks sharper on
-        // YouTube/TikTok/Instagram and is a fraction of the size.
-        let preset = social ? AVAssetExportPreset1920x1080 : AVAssetExportPresetHighestQuality
-        guard let exporter = AVAssetExportSession(
-            asset: comp, presetName: preset
-        ) else { throw AIEditor.PolishError.exportFailed }
+        // YouTube/TikTok/Instagram and is a fraction of the size. A framed
+        // export already carries its target size, so no preset may rescale it
+        // — that's what would squash a 9:16 short back into 16:9.
+        let preset = (cine != nil || !social)
+            ? AVAssetExportPresetHighestQuality : AVAssetExportPreset1920x1080
+        let wantsCaptions = burnCaptions && !transcript.isEmpty
 
-        if burnCaptions, !transcript.isEmpty {
-            exporter.videoComposition = try await captionComposition(for: comp)
+        var framed: URL?
+        defer { if let framed { try? FileManager.default.removeItem(at: framed) } }
+        if let cine {
+            exportStage = "Framing…"
+            let pass = FileManager.default.temporaryDirectory
+                .appendingPathComponent("lazystudio-frame-\(UUID().uuidString).mp4")
+            try await Self.run(asset: comp, videoComposition: cine,
+                               preset: AVAssetExportPresetHighestQuality, to: pass)
+            framed = pass
         }
-        try await exporter.export(to: staging, as: .mp4)
+
+        if wantsCaptions {
+            exportStage = "Burning captions…"
+            let source: AVAsset = framed.map { AVURLAsset(url: $0) } ?? comp
+            let captions = try await captionComposition(for: source)
+            try await Self.run(asset: source, videoComposition: captions,
+                               preset: preset, to: staging)
+        } else if let framed {
+            // Nothing left to add — the framed pass is the export.
+            exportStage = "Saving…"
+            try FileManager.default.moveItem(at: framed, to: staging)
+        } else {
+            exportStage = "Encoding…"
+            try await Self.run(asset: comp, videoComposition: nil,
+                               preset: preset, to: staging)
+        }
+        exportStage = ""
         do {
             try FileManager.default.moveItem(at: staging, to: output)
         } catch {
@@ -520,7 +630,17 @@ final class EditSession: ObservableObject {
         return blocks
     }
 
-    private func captionComposition(for comp: AVMutableComposition) async throws -> AVMutableVideoComposition {
+    /// Run one export pass. Split out so the framing pass and the caption
+    /// pass are the same code with different compositions.
+    private static func run(asset: AVAsset, videoComposition: AVMutableVideoComposition?,
+                            preset: String, to output: URL) async throws {
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: preset)
+        else { throw AIEditor.PolishError.exportFailed }
+        exporter.videoComposition = videoComposition
+        try await exporter.export(to: output, as: .mp4)
+    }
+
+    private func captionComposition(for comp: AVAsset) async throws -> AVMutableVideoComposition {
         let videoComp = try await AVMutableVideoComposition.videoComposition(withPropertiesOf: comp)
         let size = videoComp.renderSize
         let parent = CALayer()
@@ -660,5 +780,134 @@ final class EditSession: ObservableObject {
             postProcessingAsVideoLayer: videoLayer, in: parent
         )
         return videoComp
+    }
+
+    // MARK: - GIF
+
+    /// A looping GIF of the current edit — framing, zooms and cursor included,
+    /// because it renders through the same composition the mp4 does.
+    func exportGIF(to destination: URL, fps: Double = 12, maxWidth: CGFloat = 720) async throws -> URL {
+        isExporting = true
+        exportStage = "Rendering GIF…"
+        defer { isExporting = false; exportStage = "" }
+
+        let comp = try await Self.composition(asset: AVURLAsset(url: url), keep: keptRanges)
+        let generator = AVAssetImageGenerator(asset: comp)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter =
+            CMTime(seconds: 1 / (fps * 2), preferredTimescale: 600)
+        generator.videoComposition = await cinematicComposition(for: comp, social: false)
+        generator.appliesPreferredTrackTransform = generator.videoComposition == nil
+        let canvas = generator.videoComposition?.renderSize ?? videoSize
+        let shrink = min(1, maxWidth / max(canvas.width, 1))
+        generator.maximumSize = CGSize(width: (canvas.width * shrink).rounded(),
+                                       height: (canvas.height * shrink).rounded())
+
+        let total = max(keptDuration, 0.1)
+        // 600 frames is 50s at 12fps. Past that a GIF stops being something
+        // you can actually send anyone, so we cap instead of pretending.
+        let count = min(Int(total * fps), 600)
+        guard count > 1 else { throw AIEditor.PolishError.exportFailed }
+
+        try? FileManager.default.removeItem(at: destination)
+        guard let sink = CGImageDestinationCreateWithURL(
+            destination as CFURL, UTType.gif.identifier as CFString, count, nil
+        ) else { throw AIEditor.PolishError.exportFailed }
+        CGImageDestinationSetProperties(sink, [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0],
+        ] as CFDictionary)
+        let frameProps = [
+            kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1 / fps],
+        ] as CFDictionary
+
+        var written = 0
+        for i in 0..<count {
+            let t = total * Double(i) / Double(count)
+            guard let cg = try? await generator.image(
+                at: CMTime(seconds: t, preferredTimescale: 600)
+            ).image else { continue }
+            CGImageDestinationAddImage(sink, cg, frameProps)
+            written += 1
+            exportStage = "Rendering GIF… \(i * 100 / count)%"
+        }
+        guard written > 1, CGImageDestinationFinalize(sink) else {
+            throw AIEditor.PolishError.exportFailed
+        }
+        return destination
+    }
+
+    /// A still of the *finished* frame at a source timestamp — cuts, framing,
+    /// zoom and cursor all applied. Agents asking "what does this look like?"
+    /// should get the same picture the editor is showing.
+    func frame(atSource t: Double, maxSize: CGFloat = 900) async -> CGImage? {
+        let asset = AVURLAsset(url: url)
+        var target: AVAsset = asset
+        var time = t
+        if hasCuts, let comp = try? await Self.composition(asset: asset, keep: keptRanges) {
+            target = comp
+            time = playerTime(fromSource: t) ?? 0
+        }
+        let generator = AVAssetImageGenerator(asset: target)
+        generator.maximumSize = CGSize(width: maxSize, height: maxSize)
+        generator.videoComposition = await cinematicComposition(for: target, social: false)
+        generator.appliesPreferredTrackTransform = generator.videoComposition == nil
+        return try? await generator.image(
+            at: CMTime(seconds: max(0, time), preferredTimescale: 600)
+        ).image
+    }
+
+    // MARK: - Project file
+
+    /// Cuts and look, stored next to the recording. The video file stays the
+    /// untouched original; this is the edit.
+    private struct Project: Codable {
+        struct Cut: Codable {
+            var start: Double
+            var end: Double
+            var kept: Bool
+            var note: String?
+        }
+        var segments: [Cut]
+        var style: CinematicStyle?
+    }
+
+    static func projectURL(for recording: URL) -> URL {
+        recording.deletingPathExtension().appendingPathExtension("lazystudio.json")
+    }
+
+    /// The edit belongs to the file, not to the window — close the app and
+    /// come back tomorrow to the same cuts and the same look.
+    ///
+    /// Debounced: dragging a slider calls this on every frame, and the edit is
+    /// worth exactly one write once you let go.
+    func saveProject() {
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            self?.writeProject()
+        }
+    }
+
+    private func writeProject() {
+        let project = Project(
+            segments: segments.map {
+                .init(start: $0.start, end: $0.end, kept: $0.kept, note: $0.note)
+            },
+            style: style
+        )
+        guard let data = try? JSONEncoder().encode(project) else { return }
+        try? data.write(to: Self.projectURL(for: url))
+    }
+
+    func loadProject() {
+        guard let data = try? Data(contentsOf: Self.projectURL(for: url)),
+              let project = try? JSONDecoder().decode(Project.self, from: data)
+        else { return }
+        if let saved = project.style { style = saved }
+        let restored = project.segments
+            .filter { $0.end > $0.start }
+            .map { Segment(start: $0.start, end: $0.end, kept: $0.kept, note: $0.note) }
+        if !restored.isEmpty { segments = restored }
     }
 }

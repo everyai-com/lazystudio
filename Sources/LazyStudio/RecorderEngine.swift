@@ -64,6 +64,7 @@ final class RecorderEngine: NSObject, ObservableObject {
     private let cameraOverlay = CameraOverlayController()
     private let effectsOverlay = EffectsOverlayController()
     private let recordingHUD = RecordingHUDController()
+    private let cursorTracker = CursorTrackRecorder()
     private var editorObservation: AnyCancellable?
 
     override init() {
@@ -188,7 +189,13 @@ final class RecorderEngine: NSObject, ObservableObject {
             let content = try await SCShareableContent.excludingDesktopWindows(
                 false, onScreenWindowsOnly: true
             )
-            guard let display = content.displays.first else {
+            // Match the display the overlays live on. Grabbing displays.first
+            // on a multi-monitor Mac is how you get a recording of the screen
+            // you weren't looking at.
+            let mainID = (NSScreen.main?.deviceDescription[
+                NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            guard let display = content.displays.first(where: { $0.displayID == mainID })
+                ?? content.displays.first else {
                 statusMessage = "No screen found"
                 return
             }
@@ -204,7 +211,12 @@ final class RecorderEngine: NSObject, ObservableObject {
             config.width = Int(filter.contentRect.width * scale)
             config.height = Int(filter.contentRect.height * scale)
             config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-            config.showsCursor = true
+            // With smooth cursor on, the real pointer is hidden and redrawn in
+            // post — bigger, un-jittered, click-reactive. Baking it in would
+            // give you two cursors and no way to undo either.
+            let style = CinematicStyle.saved
+            let drawCursorInPost = style.smoothCursor
+            config.showsCursor = !drawCursorInPost
             // Social-friendly capture: sRGB so colors don't wash out when
             // platforms convert from display P3; deeper queue = fewer dropped
             // frames during busy scrolling; 48 kHz stereo is what YouTube,
@@ -249,7 +261,17 @@ final class RecorderEngine: NSObject, ObservableObject {
             self.recordingStartedAt = Date()
             self.retakeMarkers = []
 
-            if clickEffects { effectsOverlay.start() }
+            // Cursor + click track: what auto-zoom aims at and what the
+            // renderer draws. Cheap enough to always record.
+            cursorTracker.start(
+                screen: NSScreen.main?.frame ?? filter.contentRect,
+                pixelSize: CGSize(width: config.width, height: config.height),
+                cursorHidden: drawCursorInPost
+            )
+
+            // The live ripple bakes yellow rings into the pixels forever. When
+            // the renderer can draw them in post instead, let it.
+            if clickEffects && !drawCursorInPost { effectsOverlay.start() }
             recordingHUD.show(onStop: { [weak self] in
                 Task { await self?.stop() }
             }, onCancel: { [weak self] in
@@ -294,6 +316,8 @@ final class RecorderEngine: NSObject, ObservableObject {
                 }
             }
         }
+        // Take the track before cleanup tears the recorder down.
+        let track = cursorTracker.stop()
         cleanupAfterStream()
         guard let url = lastRecordingURL,
               FileManager.default.fileExists(atPath: url.path) else {
@@ -301,6 +325,7 @@ final class RecorderEngine: NSObject, ObservableObject {
             return
         }
         saveMarkers(for: url)
+        track?.save(for: url)
         statusMessage = "Saved"
         // Straight into the editor with the fresh video selected —
         // recorder and editor are the same app, no window shuffle.
@@ -336,6 +361,7 @@ final class RecorderEngine: NSObject, ObservableObject {
     /// Tear down everything tied to a live stream — used by both normal stop
     /// and the stream-died-with-error path, so overlays never get stuck.
     private func cleanupAfterStream() {
+        cursorTracker.stop()
         cameraOverlay.hide()
         effectsOverlay.stop()
         recordingHUD.hide()

@@ -366,6 +366,7 @@ struct LibraryView: View {
                 // Right rail: AI + what got cut + transcript
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        LookPanel(session: session)
                         aiPanel(for: item)
                         if session.hasCuts { removedPanel(session) }
                         transcriptPanel(session)
@@ -932,10 +933,40 @@ struct LibraryView: View {
                         Button("Undo all") { Task { await session.revert() } }
                             .disabled(session.isExporting)
                     }
+                    // GIFs render through the same composition as the mp4, so
+                    // the frame, zooms and cursor are all there.
+                    Button {
+                        Task {
+                            let panel = NSSavePanel()
+                            panel.title = "Export GIF"
+                            panel.nameFieldStringValue =
+                                item.url.deletingPathExtension().lastPathComponent + ".gif"
+                            panel.directoryURL = recorder.recordingsDirectory
+                            panel.canCreateDirectories = true
+                            guard panel.runModal() == .OK, var dest = panel.url else { return }
+                            if dest.pathExtension.lowercased() != "gif" {
+                                dest.appendPathExtension("gif")
+                            }
+                            do {
+                                exportedURL = try await session.exportGIF(to: dest)
+                                NSSound(named: "Glass")?.play()
+                            } catch { errorText = "Couldn't write that GIF — try a shorter clip." }
+                        }
+                    } label: {
+                        Label("Export GIF", systemImage: "photo.stack")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(session.isExporting)
+                    Text("Silent, looping, ≤50s — for READMEs, issues and Slack.")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                     if session.isExporting {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text("Exporting — you can keep working…").font(.caption2)
+                            Text(session.exportStage.isEmpty
+                                 ? "Exporting — you can keep working…"
+                                 : session.exportStage)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -1023,7 +1054,9 @@ struct CaptionPreviewOverlay: View {
         // 7% up from ITS bottom edge — exactly where the export burns it.
         GeometryReader { geo in
             let style = EditSession.CaptionStyle(rawValue: styleRaw) ?? .boldPop
-            let vs = session.videoSize
+            // The framed canvas, not the raw capture — otherwise captions
+            // drift the moment you switch to 9:16.
+            let vs = session.renderSize
             let scale = min(geo.size.width / vs.width, geo.size.height / vs.height)
             let fitted = CGSize(width: vs.width * scale, height: vs.height * scale)
             let bottomInset = (geo.size.height - fitted.height) / 2 + fitted.height * 0.07

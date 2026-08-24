@@ -243,10 +243,18 @@ final class MCPServer {
         case "capture_frame":
             guard let u = url(for: args["video"] as? String ?? "") else { return text("Video not found") }
             let t = (args["time"] as? NSNumber)?.doubleValue ?? 0
-            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: u))
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 800, height: 800)
-            guard let cg = try? await gen.image(at: CMTime(seconds: t, preferredTimescale: 600)).image,
+            // Render through the edit, not around it: an agent that asks what
+            // a moment looks like should see the cuts, the framing and the
+            // zoom — the same picture the editor and the export produce.
+            let session: EditSession
+            if let s = LibraryView.activeSession, s.url == u {
+                session = s
+            } else {
+                session = EditSession(url: u)
+                await session.load()
+                LibraryView.adopt(session: session)
+            }
+            guard let cg = await session.frame(atSource: t, maxSize: 800),
                   let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
             else { return text("Couldn't capture frame") }
             return [["type": "image", "data": png.base64EncodedString(), "mimeType": "image/png"]]
