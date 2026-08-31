@@ -1,37 +1,16 @@
-# TODO after macOS 26 upgrade: SpeechAnalyzer transcription
+# SpeechAnalyzer compatibility note
 
-Once this Mac is on macOS 26 (Tahoe) with the matching SDK/CLT, swap
-Transcriber's engine to Apple's SpeechAnalyzer (~2.1% WER, beats Whisper,
-on-device). Reference implementation: https://github.com/Kuberwastaken/megaphone
-(MIT) — see their SpeechTranscriber usage.
+`Transcriber` already uses Apple's SpeechAnalyzer on macOS 26 when it is built
+with a Swift 6.2-or-newer toolchain. It installs the required on-device asset,
+collects word-level audio ranges, and falls back to `SFSpeechRecognizer` on
+macOS 15–25 or whenever the modern analyzer fails.
 
-Sketch (verify against the macOS 26 SDK before shipping):
+The deployment target intentionally remains macOS 15. Before changing either
+transcription path, verify both of these cases:
 
-```swift
-// In Transcriber.transcribe(url:), preferred path:
-if #available(macOS 26.0, *) {
-    let transcriber = SpeechTranscriber(
-        locale: .current,
-        transcriptionOptions: [],
-        reportingOptions: [],
-        attributeOptions: [.audioTimeRange]
-    )
-    let analyzer = SpeechAnalyzer(modules: [transcriber])
-    let file = try AVAudioFile(forReading: url)
-    async let results: [TranscriptSegment] = transcriber.results.reduce(into: []) { acc, r in
-        // r.text (AttributedString) + r.range (CMTimeRange) → TranscriptSegment
-    }
-    try await analyzer.analyzeSequence(from: file)
-    try await analyzer.finalizeAndFinishThroughEndOfInput()
-    return await results
-}
-// else: existing SFSpeechRecognizer path (keep as fallback for macOS 15).
-```
+1. A macOS 26 build downloads the model on first use and returns timestamped
+   words for a technical-vocabulary recording.
+2. A macOS 15-compatible build uses on-device legacy recognition and never
+   silently uploads recording audio for server transcription.
 
-Checklist:
-1. `xcrun --show-sdk-version` ≥ 26.0 (update Command Line Tools if not).
-2. Implement the path above in Transcriber.swift behind #available.
-3. First run downloads the speech model — call AssetInventory APIs to
-   preinstall, show "Downloading speech model…" in WelcomeWindow.
-4. Bump LSMinimumSystemVersion stays 15.0 (fallback keeps old Macs working).
-5. Test: transcript quality on a technical-vocabulary recording, then release.
+The implementation lives in `Sources/LazyStudio/Transcriber.swift`.

@@ -9,18 +9,25 @@ final class RecordingHUDController {
     private var timer: Timer?
     private var startedAt = Date()
     private let model = HUDModel()
+    private var elapsedProvider: (@MainActor @Sendable () -> TimeInterval?)?
 
-    func show(onStop: @escaping () -> Void,
+    func show(on requestedScreen: NSScreen? = nil,
+              elapsedProvider: @escaping @MainActor @Sendable () -> TimeInterval? = { nil },
+              onStop: @escaping () -> Void,
               onCancel: @escaping () -> Void = {},
-              onRetake: @escaping () -> Void = {}) {
+              onRetake: @escaping () -> Void = {},
+              onAnnotate: @escaping () -> Void = {}) {
         hide()
-        guard let screen = NSScreen.main else { return }
+        guard let screen = requestedScreen ?? NSScreen.main else { return }
         startedAt = Date()
         model.elapsed = "00:00"
         model.retakeCount = 0
+        model.isAnnotating = false
         model.onStop = onStop
         model.onCancel = onCancel
         model.onRetake = onRetake
+        model.onAnnotate = onAnnotate
+        self.elapsedProvider = elapsedProvider
 
         let hosting = NSHostingController(rootView: HUDView(model: model))
         let panel = NSPanel(
@@ -49,9 +56,7 @@ final class RecordingHUDController {
 
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
-                let s = Int(Date().timeIntervalSince(self.startedAt))
-                self.model.elapsed = String(format: "%02d:%02d", s / 60, s % 60)
+                self?.updateElapsed()
             }
         }
         // .common so the counter keeps ticking while menus/drags are open.
@@ -59,9 +64,25 @@ final class RecordingHUDController {
         self.timer = timer
     }
 
+    private func updateElapsed() {
+        let elapsed = elapsedProvider?() ?? Date().timeIntervalSince(startedAt)
+        let seconds = Int(max(0, elapsed))
+        model.elapsed = String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    }
+
     /// Bump the retake badge and re-fit the pill (the count widens it).
     func noteRetake(count: Int) {
         model.retakeCount = count
+        refit()
+    }
+
+    /// Reflect draw-mode state in the pill's pen button.
+    func setAnnotating(_ on: Bool) {
+        model.isAnnotating = on
+        refit()
+    }
+
+    private func refit() {
         guard let panel = window, let view = panel.contentViewController?.view else { return }
         view.layoutSubtreeIfNeeded()
         let size = view.fittingSize
@@ -73,6 +94,7 @@ final class RecordingHUDController {
     func hide() {
         timer?.invalidate()
         timer = nil
+        elapsedProvider = nil
         window?.orderOut(nil)
         window = nil
     }
@@ -82,9 +104,11 @@ final class RecordingHUDController {
 final class HUDModel: ObservableObject {
     @Published var elapsed = "00:00"
     @Published var retakeCount = 0
+    @Published var isAnnotating = false
     var onStop: () -> Void = {}
     var onCancel: () -> Void = {}
     var onRetake: () -> Void = {}
+    var onAnnotate: () -> Void = {}
 }
 
 private struct HUDView: View {
@@ -93,50 +117,83 @@ private struct HUDView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Circle()
-                .fill(.red)
-                .frame(width: 10, height: 10)
-                .opacity(pulse ? 0.3 : 1)
-                .animation(.easeInOut(duration: 0.8).repeatForever(), value: pulse)
-            Text(model.elapsed)
-                .font(.system(.body, design: .monospaced).bold())
-                .foregroundStyle(.white)
-            Button {
-                model.onStop()
-            } label: {
-                Label("Stop", systemImage: "stop.fill")
-                    .font(.callout.bold())
+            // Loom leads with a solid red stop button.
+            Button(action: model.onStop) {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13, weight: .bold))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.small)
-            Button {
-                model.onRetake()
-            } label: {
-                if model.retakeCount > 0 {
-                    Label("\(model.retakeCount)", systemImage: "arrow.uturn.backward")
-                        .font(.callout.bold())
-                } else {
+            .buttonStyle(PillButtonStyle(tint: .red, prominent: true))
+            .help("Stop & save (⌘⇧R)")
+
+            // Live status: pulsing dot + timer.
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(.red)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: .red.opacity(0.8), radius: pulse ? 5 : 1)
+                    .opacity(pulse ? 0.35 : 1)
+                    .animation(.easeInOut(duration: 0.9).repeatForever(), value: pulse)
+                Text(model.elapsed)
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .contentTransition(.numericText())
+            }
+
+            Divider().frame(height: 18).overlay(.white.opacity(0.12))
+
+            // Draw on the screen (pen, arrows, boxes, hide sensitive info).
+            Button(action: model.onAnnotate) {
+                Image(systemName: "pencil.tip.crop.circle")
+            }
+            .buttonStyle(PillButtonStyle(tint: model.isAnnotating ? .yellow : .white,
+                                         prominent: model.isAnnotating))
+            .help("Draw on screen (⌘⇧A)")
+
+            // Secondary: retake + discard, icon-only to stay compact.
+            Button(action: model.onRetake) {
+                HStack(spacing: 5) {
                     Image(systemName: "arrow.uturn.backward")
+                    if model.retakeCount > 0 {
+                        Text("\(model.retakeCount)").font(.system(size: 12, weight: .bold))
+                    }
                 }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(PillButtonStyle(tint: .white))
             .help("Retake — mark the last take as bad; the AI cuts it (⌘⇧X)")
-            Button {
-                model.onCancel()
-            } label: {
+
+            Button(action: model.onCancel) {
                 Image(systemName: "trash")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(PillButtonStyle(tint: .white))
             .help("Discard this recording")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.black.opacity(0.75), in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.15)))
-        .padding(6)
+        .padding(.vertical, 9)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(.black.opacity(0.55), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.14)))
+        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+        .padding(8)
         .onAppear { pulse = true }
+    }
+}
+
+/// Compact, rounded control used across the recording pill — Loom-style.
+private struct PillButtonStyle: ButtonStyle {
+    var tint: Color
+    var prominent: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(prominent ? Color.white : tint)
+            .frame(minWidth: 30, minHeight: 26)
+            .padding(.horizontal, prominent ? 12 : 8)
+            .background(
+                Capsule().fill(prominent ? tint.opacity(configuration.isPressed ? 0.75 : 1)
+                                         : Color.white.opacity(configuration.isPressed ? 0.22 : 0.12))
+            )
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

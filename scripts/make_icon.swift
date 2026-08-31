@@ -74,5 +74,5 @@ let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "icon.png
 guard let tiff = image.tiffRepresentation,
       let rep = NSBitmapImageRep(data: tiff),
       let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
-try! png.write(to: URL(fileURLWithPath: out))
+try png.write(to: URL(fileURLWithPath: out))
 print("wrote \(out)")

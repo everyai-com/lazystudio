@@ -83,12 +83,12 @@ struct BatchEditView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accent)
-                .disabled(picked.isEmpty || running || recorder.activeAgent == nil)
+                .disabled(picked.isEmpty || running || recorder.readyAgent == nil)
                 if running {
                     ProgressView().controlSize(.small)
                 }
             }
-            if recorder.activeAgent == nil {
+            if recorder.readyAgent == nil {
                 Text("Install and log in to Claude Code or Codex first (see any video's editor).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -103,7 +103,7 @@ struct BatchEditView: View {
     }
 
     private func runBatch() {
-        guard let agent = recorder.activeAgent, !running else { return }
+        guard let agent = recorder.readyAgent, !running else { return }
         running = true
         let urls = rawItems.map(\.url).filter { picked.contains($0) }
         let extra = instruction.isEmpty ? nil : instruction

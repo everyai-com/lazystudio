@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "LazyStudio",
             path: "Sources/LazyStudio"
+        ),
+        .testTarget(
+            name: "LazyStudioTests",
+            dependencies: ["LazyStudio"],
+            path: "Tests/LazyStudioTests"
         )
     ]
 )

@@ -25,11 +25,17 @@ struct ChatEditorView: View {
         pickedURL.map { store.thread(for: $0) } ?? []
     }
 
+    private var activeAgentReady: Bool {
+        guard let agent = recorder.activeAgent else { return false }
+        return recorder.agentLoggedIn[agent.id] != false
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             chatColumn
                 .frame(minWidth: 320, maxWidth: 400)
-            Divider()
+                .background(Theme.veedPanel)
+            Rectangle().fill(Theme.veedStroke).frame(width: 1)
             previewColumn
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -37,7 +43,7 @@ struct ChatEditorView: View {
             model.refresh(dir: recorder.recordingsDirectory)
             if pickedURL == nil {
                 // Come back to the same conversation you left.
-                let remembered = model.items.first { $0.url.lastPathComponent == store.lastVideo }
+                let remembered = model.items.first { store.isLastVideo($0.url) }
                 if let target = remembered ?? model.items.first { pick(target.url) }
             }
         }
@@ -146,6 +152,22 @@ struct ChatEditorView: View {
             }
 
             Divider()
+            if let persistenceError = store.persistenceError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(persistenceError)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("Retry") { store.retryPersistence() }
+                        .font(.caption2)
+                        .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.08))
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(suggestions, id: \.self) { s in
@@ -171,13 +193,20 @@ struct ChatEditorView: View {
                     send()
                 } label: { Image(systemName: "arrow.up.circle.fill").font(.title2) }
                 .buttonStyle(.borderless)
-                .disabled(busy || input.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(busy || !activeAgentReady
+                          || input.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding(10)
-            if let agent = recorder.activeAgent {
+            if let agent = recorder.activeAgent,
+               recorder.agentLoggedIn[agent.id] != false {
                 Text("Powered by \(agent.displayName) + LazyStudio tools")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                    .padding(.bottom, 8)
+            } else if let agent = recorder.activeAgent {
+                Text("Sign in to \(agent.displayName) in Settings to edit.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
                     .padding(.bottom, 8)
             } else {
                 Text("Install Claude Code or Codex to chat-edit.")
@@ -194,12 +223,13 @@ struct ChatEditorView: View {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busy,
               let agent = recorder.activeAgent,
+              recorder.agentLoggedIn[agent.id] != false,
               let url = pickedURL, let session else { return }
         input = ""
         store.append(.init(fromUser: true, text: text), for: url)
         busy = true
         let followUp = messages.filter(\.fromUser).count > 1
-        lslog("chat: send via \(agent.id) — \(text.prefix(80))")
+        lslog("chat: request started via \(agent.id)")
 
         let state = session.segments.map {
             String(format: "%.1f-%.1f %@", $0.start, $0.end, $0.kept ? "KEEP" : "cut")
@@ -219,30 +249,30 @@ struct ChatEditorView: View {
         Task {
             var reply = ""
             var failure: String?
-            if agent.id == "claude" {
+            if agent.id == "claude" || agent.id == "codex" {
                 do {
                     reply = try await agent.chat(message: prompt, followUp: followUp)
                 } catch {
-                    lslog("chat: claude direct failed — \(error.localizedDescription.prefix(300))")
-                    failure = error.localizedDescription
+                    lslog("chat: \(agent.id) direct request failed")
+                    failure = "The AI editor could not complete that request."
                 }
             }
-            // Planner mode: primary for codex/gemini, automatic fallback
-            // when the direct path fails or comes back empty.
-            if agent.id != "claude" || reply.isEmpty {
+            // Gemini currently uses planner mode. Claude and Codex fall back
+            // to it if their direct MCP tool path fails or returns no reply.
+            if (agent.id != "claude" && agent.id != "codex") || reply.isEmpty {
                 do {
                     reply = try await plannerEdit(agent: agent, url: url,
                                                   session: session, request: text)
                     failure = nil
                 } catch {
-                    lslog("chat: planner failed — \(error.localizedDescription.prefix(300))")
-                    failure = failure ?? error.localizedDescription
+                    lslog("chat: planner request failed")
+                    failure = failure ?? "The AI editor could not complete that request."
                 }
             }
 
             if let failure, reply.isEmpty {
                 store.append(.init(fromUser: false,
-                    text: "That didn't work: \(failure)\n(Full details: ~/Library/Logs/LazyStudio.log)"),
+                    text: "That didn't work: \(failure) Check your AI editor setup and try again."),
                     for: url)
             } else {
                 var msg = ChatStore.Msg(fromUser: false,

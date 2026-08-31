@@ -22,6 +22,7 @@ struct PlayerView: NSViewRepresentable {
 @MainActor
 enum ResultWindow {
     private static var window: NSWindow?
+    private static let delegate = ResultWindowDelegate()
 
     static func show(url: URL, recorder: RecorderEngine) {
         close()
@@ -32,6 +33,9 @@ enum ResultWindow {
         w.title = "Your video is ready! 🎉"
         w.styleMask = [.titled, .closable, .miniaturizable]
         w.isReleasedWhenClosed = false
+        w.delegate = delegate
+        w.minSize = NSSize(width: 520, height: 410)
+        w.setContentSize(NSSize(width: 620, height: 500))
         w.center()
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -39,8 +43,21 @@ enum ResultWindow {
     }
 
     static func close() {
+        window?.contentViewController = nil
         window?.close()
         window = nil
+    }
+
+    fileprivate static func didClose(_ closingWindow: NSWindow) {
+        guard window === closingWindow else { return }
+        window = nil
+    }
+}
+
+private final class ResultWindowDelegate: NSObject, NSWindowDelegate {
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        ResultWindow.didClose(window)
     }
 }
 
@@ -57,8 +74,23 @@ private struct ResultView: View {
         _player = State(initialValue: AVPlayer(url: url))
     }
 
-    /// Once polish finishes, show the polished cut instead.
-    private var showingPolished: Bool { editor.lastPolishedURL != nil }
+    @State private var isPolishingThisRecording = false
+
+    /// `AIEditor` is shared by the whole app. Only adopt its output when it
+    /// is the deterministic sibling generated from *this* source; otherwise a
+    /// batch/edit job could replace this recording's preview or Finder target.
+    private var polishedURL: URL? {
+        guard let output = editor.lastPolishedURL,
+              output.standardizedFileURL == expectedPolishedURL.standardizedFileURL
+        else { return nil }
+        return output
+    }
+
+    private var expectedPolishedURL: URL {
+        url.deletingPathExtension().appendingPathExtension("polished.mp4")
+    }
+
+    private var showingPolished: Bool { polishedURL != nil }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -66,10 +98,10 @@ private struct ResultView: View {
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
 
-            if editor.isPolishing {
+            if isPolishingThisRecording {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
-                    Text(editor.stage)
+                    Text(editor.stage.isEmpty ? "Polishing your recording…" : editor.stage)
                         .font(.title3)
                 }
                 .padding(.vertical, 6)
@@ -86,10 +118,14 @@ private struct ResultView: View {
             }
 
             HStack(spacing: 12) {
-                if !showingPolished, !editor.isPolishing {
+                if !showingPolished, !isPolishingThisRecording {
                     Button {
-                        guard let agent = recorder.activeAgent else { return }
-                        Task { await editor.polish(url: url, agent: agent) }
+                        guard let agent = recorder.readyAgent else { return }
+                        isPolishingThisRecording = true
+                        Task {
+                            await editor.polish(url: url, agent: agent)
+                            isPolishingThisRecording = false
+                        }
                     } label: {
                         Label("Make it awesome", systemImage: "wand.and.stars")
                             .font(.title3.bold())
@@ -98,15 +134,15 @@ private struct ResultView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Theme.accent)
-                    .disabled(recorder.agents.isEmpty)
-                    .help(recorder.agents.isEmpty
-                          ? "Install Claude Code or Codex first"
+                    .disabled(recorder.readyAgent == nil)
+                    .help(recorder.readyAgent == nil
+                          ? "Install and sign in to Claude Code, Codex, or Gemini first"
                           : "AI removes silences and mistakes for you")
                 }
 
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting(
-                        [editor.lastPolishedURL ?? url]
+                        [polishedURL ?? url]
                     )
                 } label: {
                     Label("Show my video", systemImage: "folder")
@@ -133,13 +169,17 @@ private struct ResultView: View {
         .padding(18)
         .frame(width: 560)
         .onChange(of: editor.lastPolishedURL) { _, polished in
-            if let polished {
+            if let polished,
+               polished.standardizedFileURL == expectedPolishedURL.standardizedFileURL {
                 player.pause()
                 player = AVPlayer(url: polished)
                 player.play()
             }
         }
         .onAppear { player.play() }
-        .onDisappear { player.pause() }
+        .onDisappear {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+        }
     }
 }

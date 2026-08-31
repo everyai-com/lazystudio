@@ -102,6 +102,7 @@ private struct TeleprompterView: View {
                             .padding(8)
                             .allowsHitTesting(false)
                     }
+                    .onChange(of: model.script) { _, _ in model.persist() }
             } else if model.isScrolling {
                 GeometryReader { geo in
                     Text(model.script)
@@ -126,12 +127,20 @@ private struct TeleprompterView: View {
                 .strokeBorder(.white.opacity(0.12))
         )
         .padding(4)
+        .onDisappear {
+            model.isScrolling = false
+            stopScroll()
+        }
     }
 
     private func startScroll() {
         timer?.invalidate()
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
             Task { @MainActor in
+                guard model.isScrolling else {
+                    stopScroll()
+                    return
+                }
                 offset += CGFloat(model.speed) / 60.0
             }
         }

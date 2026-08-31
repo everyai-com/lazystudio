@@ -23,10 +23,10 @@ enum MainWindow {
         w.title = "LazyStudio"
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.titlebarAppearsTransparent = true
-        // The studio is always dark — it's a look, not a preference.
-        w.appearance = NSAppearance(named: .darkAqua)
-        w.setContentSize(NSSize(width: 900, height: 600))
-        w.minSize = NSSize(width: 760, height: 500)
+        // Light VEED editing surface, stable in either system appearance.
+        w.appearance = NSAppearance(named: .aqua)
+        w.setContentSize(NSSize(width: 980, height: 640))
+        w.minSize = NSSize(width: 720, height: 520)
         w.isReleasedWhenClosed = false
         w.delegate = delegate
         w.center()
@@ -115,6 +115,7 @@ private struct AppShellView: View {
                         .foregroundStyle(pane == p ? Theme.accent : Color.secondary)
                 }
                 .tag(p)
+                .accessibilityLabel("\(p.rawValue) workspace")
             }
             .safeAreaInset(edge: .top) {
                 HStack(spacing: 8) {
@@ -147,6 +148,7 @@ private struct AppShellView: View {
             .onReceive(NotificationCenter.default.publisher(for: .lsOpenChat)) { _ in
                 pane = .edit
             }
+            .accessibilityLabel("LazyStudio navigation")
         } detail: {
             let _ = pane
             switch pane {
@@ -166,7 +168,12 @@ private struct MainView: View {
     @ObservedObject var recorder: RecorderEngine
     @ObservedObject var editor: AIEditor
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(CameraOverlayController.mirrorKey) private var mirrorCamera = true
+    @AppStorage("includeMicrophone") private var savedMicrophone = true
+    @AppStorage("includeSystemAudio") private var savedSystemAudio = true
+    @AppStorage("showCamera") private var savedCamera = true
+    @AppStorage("clickEffects") private var savedClickEffects = true
 
     init(recorder: RecorderEngine) {
         self.recorder = recorder
@@ -175,8 +182,9 @@ private struct MainView: View {
 
     var body: some View {
         ZStack {
-            VStack(spacing: 12) {
-                VStack(spacing: 4) {
+            ScrollView {
+                VStack(spacing: 16) {
+                    VStack(spacing: 5) {
                     ZStack {
                         Circle()
                             .fill(Theme.brandGradient)
@@ -186,23 +194,26 @@ private struct MainView: View {
                             .font(.title2)
                             .foregroundStyle(.white)
                     }
-                    Text("LazyStudio")
-                        .font(.title2.bold())
-                    Text("Record lazily. Ship polished.")
-                        .font(.caption)
+                    Text("Ready to record")
+                        .font(.title2.weight(.semibold))
+                    Text("Your primary display will be captured. Choose the inputs you want included.")
+                        .font(.callout)
+                        .multilineTextAlignment(.center)
                         .foregroundStyle(.secondary)
+                        .frame(maxWidth: 380)
                 }
                 .padding(.bottom, 6)
 
-                VStack(spacing: 8) {
-                    sourceRow("display", "Full screen", nil)
-                    sourceRow("video.fill", "Camera", $recorder.showCamera)
-                    sourceRow("mic.fill", "Microphone", $recorder.includeMicrophone)
-                    sourceRow("speaker.wave.2.fill", "Computer sound", $recorder.includeSystemAudio)
-                    sourceRow("cursorarrow.rays", "Highlight clicks", $recorder.clickEffects)
+                    VStack(spacing: 8) {
+                    sourceRow("display", "Screen", detail: selectedScreenSummary, nil)
+                    sourceRow("video.fill", "Camera bubble", detail: "Optional", settingBinding($recorder.showCamera, storage: $savedCamera))
+                    sourceRow("mic.fill", "Microphone", detail: "Optional", settingBinding($recorder.includeMicrophone, storage: $savedMicrophone))
+                    sourceRow("speaker.wave.2.fill", "Computer audio", detail: "Optional", settingBinding($recorder.includeSystemAudio, storage: $savedSystemAudio))
+                    sourceRow("cursorarrow.rays", "Click highlights", detail: "Optional", settingBinding($recorder.clickEffects, storage: $savedClickEffects))
                     if recorder.showCamera {
-                        sourceRow("arrow.left.arrow.right", "Mirror camera", $mirrorCamera)
+                        sourceRow("arrow.left.arrow.right", "Mirror camera", detail: "Preview only", $mirrorCamera)
                     }
+                    areaRow
                     prompterRow
                 }
 
@@ -215,6 +226,7 @@ private struct MainView: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(editor.isPolishing || recorder.isRecording)
                 .padding(.top, 8)
+                .accessibilityHint("Starts recording your primary display after a short countdown")
 
                 // Status / polish progress
                 if editor.isPolishing {
@@ -231,8 +243,8 @@ private struct MainView: View {
                         .lineLimit(2)
                 }
             }
-            .padding(22)
-            .frame(width: 320)
+                .padding(24)
+                .frame(maxWidth: 480)
             .lsCard(radius: 22)
             .overlay(alignment: .topTrailing) {
                 Button { openSettings() } label: {
@@ -241,15 +253,59 @@ private struct MainView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .padding(12)
+                .accessibilityLabel("Open recording settings")
+                .accessibilityHint("Changes are saved automatically")
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 32)
             }
         }
         .studioStage()
+        .onAppear {
+            recorder.includeMicrophone = savedMicrophone
+            recorder.includeSystemAudio = savedSystemAudio
+            recorder.showCamera = savedCamera
+            recorder.clickEffects = savedClickEffects
+            recorder.updateBubblePreview()
+        }
         .onChange(of: recorder.showCamera) { _, _ in
             recorder.updateBubblePreview()
         }
         .onChange(of: mirrorCamera) { _, _ in
             recorder.cameraMirrorChanged()
         }
+    }
+
+    /// Full-screen vs. a dragged-out area (Screenity-style region capture).
+    private var areaRow: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().fill(Theme.accent.opacity(0.15)).frame(width: 28, height: 28)
+                Image(systemName: "viewfinder")
+                    .font(.caption).foregroundStyle(Theme.accent)
+            }
+            Text(recorder.captureRegion == nil ? "Full screen" : "Selected area")
+                .font(.callout.weight(.medium))
+            if let region = recorder.captureRegion {
+                Text("\(Int(region.rect.width))×\(Int(region.rect.height))")
+                    .font(.caption).foregroundStyle(.tertiary)
+            }
+            Spacer()
+            if recorder.captureRegion == nil {
+                Button("Choose area…") { Task { await recorder.selectArea() } }
+                    .controlSize(.small)
+                    .disabled(recorder.isRecording)
+            } else {
+                Button("Full screen") { recorder.clearRegion() }
+                    .controlSize(.small)
+                    .disabled(recorder.isRecording)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Recording area")
     }
 
     /// Teleprompter: floating script that only you can see (never recorded).
@@ -278,10 +334,12 @@ private struct MainView: View {
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(PressableStyle())
+        .accessibilityLabel("Toggle teleprompter")
+        .accessibilityHint("Shows a script overlay that is excluded from the recording")
     }
 
     /// Loom-style pill row. Pass nil binding for a fixed label row.
-    private func sourceRow(_ icon: String, _ name: String, _ on: Binding<Bool>?) -> some View {
+    private func sourceRow(_ icon: String, _ name: String, detail: String, _ on: Binding<Bool>?) -> some View {
         let active = on?.wrappedValue ?? true
         return HStack(spacing: 10) {
             ZStack {
@@ -295,6 +353,12 @@ private struct MainView: View {
             Text(name)
                 .font(.callout.weight(.medium))
                 .foregroundStyle(active ? .primary : .secondary)
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
             Spacer()
             if let on {
                 Toggle("", isOn: on)
@@ -302,6 +366,8 @@ private struct MainView: View {
                     .controlSize(.small)
                     .labelsHidden()
                     .tint(Theme.accent)
+                    .accessibilityLabel("Include \(name)")
+                    .accessibilityHint(detail.isEmpty ? "Changes are saved automatically" : "\(detail). Changes are saved automatically")
             } else {
                 Image(systemName: "checkmark")
                     .font(.caption.bold())
@@ -311,6 +377,21 @@ private struct MainView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-        .animation(.lsSnappy(0.15), value: active)
+        .animation(reduceMotion ? nil : .lsSnappy(0.15), value: active)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var selectedScreenSummary: String {
+        NSScreen.main?.localizedName ?? "Primary display"
+    }
+
+    private func settingBinding(_ value: Binding<Bool>, storage: Binding<Bool>) -> Binding<Bool> {
+        Binding(
+            get: { value.wrappedValue },
+            set: { newValue in
+                value.wrappedValue = newValue
+                storage.wrappedValue = newValue
+            }
+        )
     }
 }

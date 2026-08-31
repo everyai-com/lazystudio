@@ -11,9 +11,13 @@ final class EffectsOverlayController {
     private var pollTimer: Timer?
     private var wasPressed = false
     private var halo: CALayer?
+    /// Clicks captured this recording (time from start, normalized position),
+    /// read back afterwards to build the AI auto-zoom track.
+    private(set) var clicks: [RecordedClick] = []
+    private var startedAt: Date?
 
-    func start() {
-        guard window == nil, let screen = NSScreen.main else { return }
+    func start(on requestedScreen: NSScreen? = nil) {
+        guard window == nil, let screen = requestedScreen ?? NSScreen.main else { return }
 
         let panel = NSPanel(
             contentRect: screen.frame,
@@ -56,6 +60,8 @@ final class EffectsOverlayController {
         // spotlight ends up frozen. mouseLocation + pressedMouseButtons need
         // no permission and work over every app.
         wasPressed = false
+        clicks = []
+        startedAt = Date()
         let screenFrame = screen.frame
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -68,6 +74,13 @@ final class EffectsOverlayController {
                 let pressed = NSEvent.pressedMouseButtons != 0
                 if pressed && !self.wasPressed {
                     self.ripple(at: p, in: content)
+                    if let started = self.startedAt, screenFrame.width > 0, screenFrame.height > 0 {
+                        self.clicks.append(RecordedClick(
+                            time: Date().timeIntervalSince(started),
+                            x: min(max(p.x / screenFrame.width, 0), 1),
+                            y: min(max(p.y / screenFrame.height, 0), 1)
+                        ))
+                    }
                 }
                 self.wasPressed = pressed
             }

@@ -22,7 +22,9 @@ final class AIEditor: ObservableObject {
     /// Plan-only path for the editor: transcribe + ask the agent, return the
     /// keep-ranges without exporting. The editor strip visualizes the plan.
     func makePlan(url: URL, agent: AgentCLI, instruction: String? = nil) async throws -> EditPlan {
+        guard !isPolishing else { throw PolishError.busy }
         isPolishing = true
+        lastError = ""
         defer { isPolishing = false; stage = "" }
         stage = "Listening to your video…"
         let segments: [TranscriptSegment]
@@ -87,15 +89,23 @@ final class AIEditor: ObservableObject {
     }
 
     func polish(url: URL, agent: AgentCLI, instruction: String? = nil) async {
-        guard !isPolishing else { return }
+        guard !isPolishing else {
+            lastPolishedURL = nil
+            lastError = PolishError.busy.errorDescription ?? "Another edit is already running."
+            return
+        }
         isPolishing = true
         lastPolishedURL = nil
         lastTitle = ""
+        lastDescription = ""
+        lastLinkedIn = ""
+        lastTweet = ""
         lastError = ""
         defer { isPolishing = false; stage = "" }
         do {
             stage = "Listening to your video…"
             let segments = try await Transcriber.transcribe(url: url)
+            guard !segments.isEmpty else { throw PolishError.noSpeech }
             let transcript = Transcriber.promptText(from: segments)
 
             let duration = try await CMTimeGetSeconds(AVURLAsset(url: url).load(.duration))
@@ -153,10 +163,12 @@ final class AIEditor: ObservableObject {
         var gaps: [(Double, Double)] = []
         var prev = 0.0
         for s in segs {
-            if s.start - prev > 0.7 { gaps.append((prev, s.start)) }
+            // Leave a small tolerance for timestamp floating-point noise so a
+            // genuine 0.70s pause is not reported as 0.7000000000000002s.
+            if s.start - prev > 0.700001 { gaps.append((prev, s.start)) }
             prev = max(prev, s.end)
         }
-        if duration - prev > 0.7 { gaps.append((prev, duration)) }
+        if duration - prev > 0.700001 { gaps.append((prev, duration)) }
         guard !gaps.isEmpty else { return "none" }
         return gaps.map { String(format: "%.1f–%.1f (%.1fs)", $0.0, $0.1, $0.1 - $0.0) }
             .joined(separator: ", ")
@@ -198,75 +210,51 @@ final class AIEditor: ObservableObject {
         guard let jsonStart = raw.firstIndex(of: "{"),
               let jsonEnd = raw.lastIndex(of: "}"),
               let data = String(raw[jsonStart...jsonEnd]).data(using: .utf8),
-              let plan = try? JSONDecoder().decode(EditPlan.self, from: data),
-              !plan.keep.isEmpty
+              let plan = try? JSONDecoder().decode(EditPlan.self, from: data)
         else {
             throw PolishError.badPlan(String(raw.prefix(300)))
         }
-        return plan
+        let keep: [EditPlan.Range]
+        do {
+            keep = try EditSession.normalizeKeepRanges(plan.keep, duration: duration)
+        } catch {
+            throw PolishError.badPlan(error.localizedDescription)
+        }
+        return EditPlan(
+            keep: keep, cuts: plan.cuts, title: plan.title,
+            description: plan.description, linkedin: plan.linkedin, tweet: plan.tweet
+        )
     }
 
     private func applyCuts(source: URL, plan: EditPlan) async throws -> URL {
         let asset = AVURLAsset(url: source)
-        let composition = AVMutableComposition()
         let duration = try await CMTimeGetSeconds(asset.load(.duration))
-
-        let videoTracks = try await asset.loadTracks(withMediaType: .video)
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-
-        var pairs: [(AVAssetTrack, AVMutableCompositionTrack)] = []
-        for track in videoTracks + audioTracks {
-            if let compTrack = composition.addMutableTrack(
-                withMediaType: track.mediaType,
-                preferredTrackID: kCMPersistentTrackID_Invalid
-            ) {
-                pairs.append((track, compTrack))
-            }
-        }
-
-        var cursor = CMTime.zero
-        for range in plan.keep {
-            let start = max(0, min(range.start, duration))
-            let end = max(start, min(range.end, duration))
-            guard end > start else { continue }
-            let timeRange = CMTimeRange(
-                start: CMTime(seconds: start, preferredTimescale: 600),
-                end: CMTime(seconds: end, preferredTimescale: 600)
-            )
-            for (src, dst) in pairs {
-                try dst.insertTimeRange(timeRange, of: src, at: cursor)
-            }
-            cursor = cursor + timeRange.duration
-        }
+        let keep = try EditSession.normalizeKeepRanges(plan.keep, duration: duration)
+        let composition = try await EditSession.composition(asset: asset, keep: keep)
 
         let output = source.deletingPathExtension()
             .appendingPathExtension("polished.mp4")
-        try? FileManager.default.removeItem(at: output)
 
         // Honor the same "Optimized for social" switch as the manual export.
         let social = UserDefaults.standard.object(forKey: "socialExport") as? Bool ?? true
-        guard let export = AVAssetExportSession(
-            asset: composition,
-            presetName: social ? AVAssetExportPreset1920x1080 : AVAssetExportPresetHighestQuality
-        ) else { throw PolishError.exportFailed }
-        try await export.export(to: output, as: .mp4)
+        try await EditSession.exportComposition(
+            composition,
+            presetName: social ? AVAssetExportPreset1920x1080 : AVAssetExportPresetHighestQuality,
+            sourceURL: source,
+            destination: output
+        )
         return output
     }
 
     /// Build an SRT from word segments, mapping source timestamps into the
     /// polished timeline (source time minus everything cut before it).
     static func srt(segments: [TranscriptSegment], keep: [EditPlan.Range]) -> String {
-        func remap(_ t: Double) -> Double? {
-            var offset = 0.0
-            for r in keep {
-                if t >= r.start && t <= r.end { return offset + (t - r.start) }
-                if t > r.end { offset += r.end - r.start }
-            }
-            return nil
-        }
         func stamp(_ t: Double) -> String {
-            let h = Int(t) / 3600, m = Int(t) % 3600 / 60, s = Int(t) % 60
-            let ms = Int((t - t.rounded(.down)) * 1000)
+            let totalMilliseconds = max(0, Int((t * 1000).rounded()))
+            let h = totalMilliseconds / 3_600_000
+            let m = totalMilliseconds % 3_600_000 / 60_000
+            let s = totalMilliseconds % 60_000 / 1000
+            let ms = totalMilliseconds % 1000
             return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
         }
 
@@ -275,8 +263,13 @@ final class AIEditor: ObservableObject {
         var words: [String] = []
         var blockStart: Double?
         var blockEnd = 0.0
-        for seg in segments {
-            guard let s = remap(seg.start), let e = remap(seg.end) else { continue }
+        for seg in EditSession.remappedTranscriptSegments(segments, keep: keep) {
+            let s = seg.start, e = seg.end
+            if blockStart != nil, s - blockEnd > 0.8, !words.isEmpty {
+                blocks.append((blockStart!, blockEnd, words.joined(separator: " ")))
+                words = []
+                blockStart = nil
+            }
             if blockStart == nil { blockStart = s }
             words.append(seg.text)
             blockEnd = e
@@ -296,12 +289,13 @@ final class AIEditor: ObservableObject {
     }
 
     enum PolishError: LocalizedError {
-        case badPlan(String), exportFailed, noSpeech
+        case badPlan(String), exportFailed, noSpeech, busy
         var errorDescription: String? {
             switch self {
             case .badPlan(let raw): "Couldn't parse the agent's edit plan: \(raw)"
             case .exportFailed: "Video export failed."
             case .noSpeech: "I couldn't hear any talking in this video. AI editing works off your voice — record with the Voice toggle on and say a few words, then try again. You can still cut by hand on the strip below."
+            case .busy: "Another AI edit is already running. Wait for it to finish, then try again."
             }
         }
     }

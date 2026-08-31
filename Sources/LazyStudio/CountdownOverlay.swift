@@ -5,8 +5,17 @@ import SwiftUI
 /// get ready instead of being recorded mid-scramble.
 @MainActor
 enum CountdownOverlay {
-    static func run(seconds: Int = 3) async {
-        guard let screen = NSScreen.main else { return }
+    private static var cancellationRequested = false
+
+    /// Cancels the active countdown. The panel is always removed before
+    /// `run` throws, so callers can safely tear down a prepared capture.
+    static func cancelCurrent() {
+        cancellationRequested = true
+    }
+
+    static func run(seconds: Int = 3, on requestedScreen: NSScreen? = nil) async throws {
+        guard let screen = requestedScreen ?? NSScreen.main else { return }
+        cancellationRequested = false
 
         let label = NSTextField(labelWithString: "")
         label.font = .systemFont(ofSize: 160, weight: .bold)
@@ -36,12 +45,22 @@ enum CountdownOverlay {
         panel.sharingType = .none
         panel.contentView = box
         panel.orderFrontRegardless()
+        defer {
+            panel.orderOut(nil)
+            cancellationRequested = false
+        }
 
         for i in stride(from: seconds, through: 1, by: -1) {
+            try Task.checkCancellation()
+            guard !cancellationRequested else { throw CancellationError() }
             label.stringValue = "\(i)"
             NSSound(named: "Tink")?.play()
-            try? await Task.sleep(for: .seconds(1))
+            // Short sleeps make the record hotkey responsive as a cancel
+            // control instead of trapping the user for the full countdown.
+            for _ in 0..<20 {
+                try await Task.sleep(for: .milliseconds(50))
+                guard !cancellationRequested else { throw CancellationError() }
+            }
         }
-        panel.orderOut(nil)
     }
 }
